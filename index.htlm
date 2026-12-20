@@ -1,0 +1,334 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>FC Mini Prototype</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      background: #0f172a;
+      color: #f8fafc;
+      font-family: system-ui, -apple-system, sans-serif;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      min-height: 100vh;
+      gap: 10px;
+    }
+    .hud {
+      display: flex;
+      gap: 24px;
+      align-items: center;
+      background: rgba(15, 23, 42, 0.9);
+      padding: 8px 18px;
+      border-radius: 999px;
+      border: 1px solid rgba(255,255,255,0.15);
+      font-weight: 700;
+    }
+    canvas {
+      background: #15803d;
+      border-radius: 12px;
+      box-shadow: 0 20px 50px rgba(0,0,0,0.5);
+      max-width: 96vw;
+    }
+    .hint { font-size: 13px; color: #cbd5e1; }
+  </style>
+</head>
+<body>
+  <div class="hud">
+    <span>HOME <span id="scoreHome">0</span> - <span id="scoreAway">0</span> AWAY</span>
+    <span id="clock">00:00</span>
+    <span id="powerWrap">Sút: <progress id="powerBar" value="0" max="100"></progress></span>
+  </div>
+  <canvas id="pitch" width="960" height="580"></canvas>
+  <div class="hint">Di chuyển: WASD/Mũi tên | Shift: Bứt tốc | J/Z: Chuyền & Đổi người | Giữ K/X: Sút</div>
+
+  <script>
+    const canvas = document.getElementById("pitch");
+    const ctx = canvas.getContext("2d");
+    const W = canvas.width, H = canvas.height;
+
+    const GOAL_W = 14, GOAL_H = 140;
+    const scoreHomeEl = document.getElementById("scoreHome");
+    const scoreAwayEl = document.getElementById("scoreAway");
+    const clockEl = document.getElementById("clock");
+    const powerBar = document.getElementById("powerBar");
+
+    const keys = {};
+    let chargingShot = false;
+    let shotPower = 0;
+    let matchTime = 0;
+    let score = { home: 0, away: 0 };
+    let goalBannerTimer = 0;
+
+    const ball = { x: W/2, y: H/2, vx: 0, vy: 0, r: 8, owner: null };
+
+    function makeTeam(side) {
+      const isHome = side === "home";
+      const baseX = isHome ? W * 0.28 : W * 0.72;
+      const color = isHome ? "#2563eb" : "#dc2626";
+      return [
+        { team: side, role: "GK", x: isHome ? 45 : W - 45, y: H/2, vx: 0, vy: 0, r: 14, color: "#eab308", speed: 155 },
+        { team: side, role: "CB", x: baseX - 90, y: H * 0.35, vx: 0, vy: 0, r: 14, color, speed: 175 },
+        { team: side, role: "CM", x: baseX + 20, y: H * 0.65, vx: 0, vy: 0, r: 14, color, speed: 190 },
+        { team: side, role: "ST", x: baseX + 140, y: H * 0.5, vx: 0, vy: 0, r: 14, color, speed: 205 },
+      ];
+    }
+
+    let home = makeTeam("home");
+    let away = makeTeam("away");
+    let controlled = home[3];
+
+    function resetPositions() {
+      home = makeTeam("home");
+      away = makeTeam("away");
+      controlled = home[3];
+      ball.x = W/2; ball.y = H/2; ball.vx = 0; ball.vy = 0; ball.owner = null;
+    }
+
+    function dist(a, b) { return Math.hypot(a.x - b.x, a.y - b.y); }
+
+    function switchNearestHome() {
+      const outfield = home.filter(p => p.role !== "GK");
+      outfield.sort((a, b) => dist(a, ball) - dist(b, ball));
+      controlled = outfield[0];
+    }
+
+    window.addEventListener("keydown", (e) => {
+      const k = e.key.toLowerCase();
+      keys[k] = true;
+      if ((k === "j" || k === "z") && !e.repeat) {
+        if (ball.owner && ball.owner.team === "home") {
+          // Chuyền cho đồng đội gần khung thành hơn
+          const mates = home.filter(p => p !== ball.owner && p.role !== "GK");
+          mates.sort((a, b) => b.x - a.x);
+          const target = mates[0] || home[2];
+          const angle = Math.atan2(target.y - ball.y, target.x - ball.x);
+          ball.vx = Math.cos(angle) * 430;
+          ball.vy = Math.sin(angle) * 430;
+          ball.owner = null;
+          controlled = target;
+        } else {
+          switchNearestHome();
+        }
+      }
+      if ((k === "k" || k === "x") && ball.owner && ball.owner.team === "home") {
+        chargingShot = true;
+      }
+    });
+
+    window.addEventListener("keyup", (e) => {
+      const k = e.key.toLowerCase();
+      keys[k] = false;
+      if ((k === "k" || k === "x") && chargingShot) {
+        chargingShot = false;
+        if (ball.owner && ball.owner.team === "home") {
+          const targetY = H/2 + (Math.random() - 0.5) * (GOAL_H * 0.75);
+          const angle = Math.atan2(targetY - ball.y, (W - 12) - ball.x);
+          const spd = 460 + shotPower * 4.2;
+          ball.vx = Math.cos(angle) * spd;
+          ball.vy = Math.sin(angle) * spd;
+          ball.owner = null;
+        }
+        shotPower = 0;
+        powerBar.value = 0;
+      }
+    });
+
+    function movePlayer(p, tx, ty, dt, sprint = false) {
+      const dx = tx - p.x, dy = ty - p.y;
+      const d = Math.hypot(dx, dy);
+      const maxSpd = p.speed * (sprint ? 1.28 : 1);
+      if (d > 2) {
+        p.vx = (dx / d) * maxSpd;
+        p.vy = (dy / d) * maxSpd;
+      } else {
+        p.vx *= 0.7; p.vy *= 0.7;
+      }
+      p.x = Math.max(18, Math.min(W - 18, p.x + p.vx * dt));
+      p.y = Math.max(18, Math.min(H - 18, p.y + p.vy * dt));
+    }
+
+    function updateAI(dt) {
+      // GK Home & Away bám theo bóng theo trục Y
+      [home[0], away[0]].forEach(gk => {
+        const targetY = Math.max(H/2 - GOAL_H/2 + 12, Math.min(H/2 + GOAL_H/2 - 12, ball.y));
+        const targetX = gk.team === "home" ? 42 : W - 42;
+        movePlayer(gk, targetX, targetY, dt, false);
+      });
+
+      // Đội khách AI đơn giản
+      const awayPress = away.slice(1).sort((a, b) => dist(a, ball) - dist(b, ball))[0];
+      away.slice(1).forEach(p => {
+        if (ball.owner === p) {
+          if (p.x < W * 0.42) {
+            movePlayer(p, 16, H/2 + (Math.random() - 0.5) * 60, dt, true);
+            if (p.x < W * 0.34 && Math.random() < 0.04) {
+              const ang = Math.atan2(H/2 - ball.y, 12 - ball.x);
+              ball.vx = Math.cos(ang) * 560;
+              ball.vy = Math.sin(ang) * 560;
+              ball.owner = null;
+            }
+          } else {
+            movePlayer(p, p.x - 120, H/2, dt, false);
+          }
+        } else if (p === awayPress) {
+          movePlayer(p, ball.x, ball.y, dt, false);
+        } else {
+          const homeAnchor = p.role === "CB" ? W * 0.75 : W * 0.55;
+          movePlayer(p, homeAnchor, Math.max(80, Math.min(H - 80, ball.y + (p.role === "ST" ? -60 : 60))), dt, false);
+        }
+      });
+
+      // Đồng đội Home hỗ trợ
+      home.slice(1).forEach(p => {
+        if (p === controlled || ball.owner === p) return;
+        const offsetX = p.role === "ST" ? 180 : p.role === "CM" ? 60 : -140;
+        const tx = Math.max(80, Math.min(W - 90, ball.x + offsetX));
+        const ty = Math.max(70, Math.min(H - 70, (p.role === "CM" ? H - ball.y : ball.y)));
+        movePlayer(p, tx, ty, dt, false);
+      });
+    }
+
+    function update(dt) {
+      if (goalBannerTimer > 0) {
+        goalBannerTimer -= dt;
+        if (goalBannerTimer <= 0) resetPositions();
+        return;
+      }
+
+      matchTime += dt;
+      const mins = String(Math.floor(matchTime / 60)).padStart(2, "0");
+      const secs = String(Math.floor(matchTime % 60)).padStart(2, "0");
+      clockEl.textContent = `${mins}:${secs}`;
+
+      if (chargingShot) {
+        shotPower = Math.min(100, shotPower + dt * 140);
+        powerBar.value = shotPower;
+      }
+
+      // Điều khiển cầu thủ Home
+      let ix = 0, iy = 0;
+      if (keys["a"] || keys["arrowleft"]) ix -= 1;
+      if (keys["d"] || keys["arrowright"]) ix += 1;
+      if (keys["w"] || keys["arrowup"]) iy -= 1;
+      if (keys["s"] || keys["arrowdown"]) iy += 1;
+      if (ix !== 0 || iy !== 0) {
+        const len = Math.hypot(ix, iy);
+        movePlayer(controlled, controlled.x + (ix/len)*40, controlled.y + (iy/len)*40, dt, !!keys["shift"]);
+      }
+
+      updateAI(dt);
+
+      // Tranh chấp / chạm bóng
+      const all = [...home, ...away];
+      for (const p of all) {
+        if (dist(p, ball) < p.r + ball.r) {
+          if (!ball.owner) {
+            ball.owner = p;
+          } else if (ball.owner.team !== p.team && Math.random() < 0.08) {
+            ball.owner = p;
+          }
+        }
+      }
+
+      if (ball.owner) {
+        const o = ball.owner;
+        const dirX = o.team === "home" ? 1 : -1;
+        ball.x = o.x + dirX * (o.r + 3);
+        ball.y = o.y + 4;
+        ball.vx = o.vx;
+        ball.vy = o.vy;
+      } else {
+        ball.x += ball.vx * dt;
+        ball.y += ball.vy * dt;
+        ball.vx *= 0.985;
+        ball.vy *= 0.985;
+      }
+
+      // Biên ngang
+      if (ball.y < 16 + ball.r) { ball.y = 16 + ball.r; ball.vy *= -0.7; }
+      if (ball.y > H - 16 - ball.r) { ball.y = H - 16 - ball.r; ball.vy *= -0.7; }
+
+      // Kiểm tra bàn thắng
+      const inGoalY = ball.y > H/2 - GOAL_H/2 && ball.y < H/2 + GOAL_H/2;
+      if (ball.x > W - 16 - ball.r) {
+        if (inGoalY) {
+          score.home++; scoreHomeEl.textContent = score.home; goalBannerTimer = 1.8;
+        } else { ball.x = W - 16 - ball.r; ball.vx *= -0.6; }
+      }
+      if (ball.x < 16 + ball.r) {
+        if (inGoalY) {
+          score.away++; scoreAwayEl.textContent = score.away; goalBannerTimer = 1.8;
+        } else { ball.x = 16 + ball.r; ball.vx *= -0.6; }
+      }
+    }
+
+    function drawPitch() {
+      ctx.strokeStyle = "rgba(255,255,255,0.75)";
+      ctx.lineWidth = 3;
+      ctx.strokeRect(16, 16, W - 32, H - 32);
+      ctx.beginPath(); ctx.moveTo(W/2, 16); ctx.lineTo(W/2, H - 16); ctx.stroke();
+      ctx.beginPath(); ctx.arc(W/2, H/2, 70, 0, Math.PI * 2); ctx.stroke();
+
+      // Khu vực cấm địa
+      ctx.strokeRect(16, H/2 - 130, 120, 260);
+      ctx.strokeRect(W - 136, H/2 - 130, 120, 260);
+
+      // Khung thành
+      ctx.fillStyle = "rgba(255,255,255,0.25)";
+      ctx.fillRect(4, H/2 - GOAL_H/2, GOAL_W, GOAL_H);
+      ctx.fillRect(W - 18, H/2 - GOAL_H/2, GOAL_W, GOAL_H);
+    }
+
+    function draw() {
+      ctx.clearRect(0, 0, W, H);
+      drawPitch();
+
+      [...home, ...away].forEach(p => {
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, p.r, 0, Math.PI * 2);
+        ctx.fillStyle = p.color;
+        ctx.fill();
+        ctx.lineWidth = p === controlled ? 3.5 : 1.5;
+        ctx.strokeStyle = p === controlled ? "#facc15" : "#fff";
+        ctx.stroke();
+
+        ctx.fillStyle = "#fff";
+        ctx.font = "bold 10px sans-serif";
+        ctx.textAlign = "center";
+        ctx.fillText(p.role, p.x, p.y + 3.5);
+      });
+
+      ctx.beginPath();
+      ctx.arc(ball.x, ball.y, ball.r, 0, Math.PI * 2);
+      ctx.fillStyle = "#fff";
+      ctx.fill();
+      ctx.strokeStyle = "#0f172a";
+      ctx.lineWidth = 1.5;
+      ctx.stroke();
+
+      if (goalBannerTimer > 0) {
+        ctx.fillStyle = "rgba(0,0,0,0.6)";
+        ctx.fillRect(0, H/2 - 55, W, 110);
+        ctx.fillStyle = "#facc15";
+        ctx.font = "900 54px sans-serif";
+        ctx.textAlign = "center";
+        ctx.fillText("GOAL!", W/2, H/2 + 18);
+      }
+    }
+
+    let last = performance.now();
+    function loop(now) {
+      const dt = Math.min(0.05, (now - last) / 1000);
+      last = now;
+      update(dt);
+      draw();
+      requestAnimationFrame(loop);
+    }
+    requestAnimationFrame(loop);
+  </script>
+</body>
+</html>
